@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Five-day weather</title>
+<style>
+:root{--bg:#e8f1f8;--card:#fff;--ink:#132535;--accent:#14568c;--on:#fff;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1821;--card:#1a2935;--ink:#eaf2f8;--accent:#8cc8f5;--on:#0e1821}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:720px;margin:0 auto;padding:32px 16px}
+form{display:flex;gap:8px}
+input,button{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid var(--accent)}
+input{flex:1;min-width:0;background:var(--card);color:var(--ink)}
+button{background:var(--accent);color:var(--on);cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}
+.card{background:var(--card);border-radius:12px;padding:16px}
+#current:empty{display:none}
+.temp{font-size:3.5rem;font-weight:700;margin:0}
+.tools{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+#forecast button{background:var(--card);color:var(--ink);border-color:transparent}
+#forecast button span{display:block}
+#forecast button[aria-pressed="true"]{border:3px solid var(--accent)}
+#detail:empty{display:none}
+#detail{margin-top:12px}
+#forecast{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin-top:12px;text-align:center}
+@media (max-width:600px){#forecast{grid-template-columns:1fr}}
+#bg,#video,#rain{position:fixed;inset:0;width:100%;height:100%;pointer-events:none}
+#bg{z-index:-3;background:linear-gradient(#1e78d6,#9fd4ff)}
+#video{z-index:-2;object-fit:cover;transition:filter 1s}
+#rain{z-index:-1}
+main{position:relative;background:color-mix(in srgb,var(--bg) 82%,transparent);border-radius:16px}
+.credit{font-size:.8rem}
+.credit a{color:inherit}
+</style>
+</head>
+<body>
+<div id="bg"></div>
+<video id="video" muted loop playsinline preload="none" hidden></video>
+<canvas id="rain"></canvas>
+<main>
+  <h1>Five-day weather</h1>
+  <form id="form">
+    <input id="city" aria-label="City name" placeholder="City name">
+    <button id="search">Search</button>
+  </form>
+  <div class="tools">
+    <button type="button" id="locate">Use my location</button>
+    <button type="button" id="unit">Show °F</button>
+  </div>
+  <p id="status" role="status"></p>
+  <section id="current" class="card"></section>
+  <section id="forecast"></section>
+  <section id="detail" class="card" aria-live="polite"></section>
+  <p class="credit">Cloud video: <a href="https://commons.wikimedia.org/wiki/File:Monsoon_Clouds_-_Albuquerque,_New_Mexico,_USA_-_5_July_2015.webm">Monsoon Clouds by John Fowler</a>, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>, darkened by weather</p>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const LABELS = {0:"Clear",1:"Mainly clear",2:"Partly cloudy",3:"Cloudy",45:"Fog",48:"Freezing fog",
+  51:"Light drizzle",53:"Drizzle",55:"Heavy drizzle",56:"Freezing drizzle",57:"Freezing drizzle",
+  61:"Light rain",63:"Rain",65:"Heavy rain",66:"Freezing rain",67:"Freezing rain",
+  71:"Light snow",73:"Snow",75:"Heavy snow",77:"Snow grains",80:"Light showers",81:"Showers",82:"Heavy showers",
+  85:"Snow showers",86:"Heavy snow showers",95:"Thunderstorm",96:"Thunderstorm with hail",99:"Thunderstorm with hail"};
+
+async function getJSON(url){
+  const res = await fetch(url);
+  if (!res.ok) throw new Error("request failed");
+  return res.json();
+}
+async function findCity(name){
+  const data = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?count=1&name=${encodeURIComponent(name)}`);
+  if (!data.results) { const e = new Error("City not found. Check the spelling."); e.friendly = true; throw e; }
+  return data.results[0];
+}
+function getWeather(lat, lon){
+  return getJSON(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,wind_speed_10m_max,sunrise,sunset&forecast_days=5&timezone=auto`);
+}
+function el(tag, text, cls){
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+// Vera video venumna intha URL-a maathunga (direct .webm or .mp4)
+const CLOUD_VIDEO = "https://commons.wikimedia.org/wiki/Special:FilePath/Monsoon_Clouds_-_Albuquerque,_New_Mexico,_USA_-_5_July_2015.webm";
+const video = $("video"), canvas = $("rain"), ctx = canvas.getContext("2d");
+const calm = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let drops = [], snowing = false;
+function setScene(code){
+  snowing = (code >= 71 && code <= 77) || code === 85 || code === 86;
+  const wet = code >= 51, clear = code <= 1;
+  $("bg").style.background = clear ? "linear-gradient(#1e78d6,#9fd4ff)" : wet ? "linear-gradient(#1b2430,#4a5968)" : "linear-gradient(#64788c,#b4c0ca)";
+  video.hidden = clear || calm;
+  video.style.filter = wet && !snowing ? "brightness(.4) saturate(.5)" : "brightness(.95)";
+  if (video.hidden) video.pause();
+  else { if (!video.src) video.src = CLOUD_VIDEO; video.play().catch(() => {}); }
+  const count = !wet || calm ? 0 : snowing ? 180 : code >= 95 ? 600 : 350;
+  drops = Array.from({length:count}, () => ({x:Math.random()*innerWidth, y:Math.random()*innerHeight, v:snowing ? 1 + Math.random() : 10 + Math.random()*8}));
+}
+function draw(){
+  if (canvas.width !== innerWidth || canvas.height !== innerHeight) { canvas.width = innerWidth; canvas.height = innerHeight; }
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = "rgba(190,215,255,.65)"; ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  for (const d of drops) {
+    if (snowing) { ctx.moveTo(d.x, d.y); ctx.arc(d.x, d.y, 2, 0, Math.PI*2); }
+    else { ctx.moveTo(d.x, d.y); ctx.lineTo(d.x - 2, d.y + d.v*1.5); }
+    d.y += d.v;
+    if (d.y > canvas.height) { d.y = -20; d.x = Math.random()*canvas.width; }
+  }
+  snowing ? ctx.fill() : ctx.stroke();
+  requestAnimationFrame(draw);
+}
+draw();
+let shown = null, selected = 0, fahrenheit = false;
+const temp = c => `${Math.round(fahrenheit ? c * 9 / 5 + 32 : c)}°${fahrenheit ? "F" : "C"}`;
+const day = date => new Date(date + "T00:00").toLocaleDateString(undefined, {weekday:"short", day:"numeric", month:"short"});
+function render(place, w){
+  shown = {place, w};
+  setScene(w.current.weather_code);
+  $("current").replaceChildren(
+    el("h2", [place.name, place.country].filter(Boolean).join(", ")),
+    el("p", temp(w.current.temperature_2m), "temp"),
+    el("p", LABELS[w.current.weather_code] || "Unknown")
+  );
+  const d = w.daily;
+  $("forecast").replaceChildren(...d.time.map((date, i) => {
+    const card = el("button", "", "card");
+    card.type = "button";
+    card.setAttribute("aria-pressed", i === selected);
+    card.append(
+      el("strong", day(date)),
+      el("span", LABELS[d.weather_code[i]] || "Unknown"),
+      el("span", `${temp(d.temperature_2m_max[i])} / ${temp(d.temperature_2m_min[i])}`)
+    );
+    card.addEventListener("click", () => {
+      selected = i;
+      [...$("forecast").children].forEach((c, n) => c.setAttribute("aria-pressed", n === i));
+      showDetail();
+    });
+    return card;
+  }));
+  showDetail();
+}
+function showDetail(){
+  const d = shown.w.daily, i = selected;
+  $("detail").replaceChildren(
+    el("h3", day(d.time[i])),
+    el("p", `Chance of rain or snow: ${d.precipitation_probability_max[i] ?? "–"}%`),
+    el("p", `Strongest wind: ${Math.round(d.wind_speed_10m_max[i])} km/h`),
+    el("p", `Sunrise ${d.sunrise[i].slice(11)}, sunset ${d.sunset[i].slice(11)}`)
+  );
+}
+async function search(name, spot){
+  if (!name && !spot) { $("status").textContent = "Enter a city name."; return; }
+  $("search").disabled = $("locate").disabled = true;
+  $("status").textContent = "Loading…";
+  shown = null; selected = 0;
+  $("current").replaceChildren(); $("forecast").replaceChildren(); $("detail").replaceChildren();
+  try {
+    const place = spot || await findCity(name);
+    render(place, await getWeather(place.latitude, place.longitude));
+    $("status").textContent = "";
+    try { if (name) localStorage.setItem("lastCity", name); } catch {}
+  } catch (e) {
+    $("status").textContent = e.friendly ? e.message : "Network problem. Check your connection and try again.";
+  } finally {
+    $("search").disabled = $("locate").disabled = false;
+  }
+}
+$("form").addEventListener("submit", e => { e.preventDefault(); search($("city").value.trim()); });
+$("unit").addEventListener("click", () => {
+  fahrenheit = !fahrenheit;
+  $("unit").textContent = fahrenheit ? "Show °C" : "Show °F";
+  if (shown) render(shown.place, shown.w);
+});
+$("locate").addEventListener("click", () => {
+  if (!navigator.geolocation) { $("status").textContent = "Location is not available in this browser."; return; }
+  $("status").textContent = "Finding your location…";
+  $("locate").disabled = $("search").disabled = true;
+  navigator.geolocation.getCurrentPosition(
+    pos => search("", {name:"Your location", latitude:pos.coords.latitude, longitude:pos.coords.longitude}),
+    () => {
+      $("locate").disabled = $("search").disabled = false;
+      $("status").textContent = "Couldn’t get your location. Search by city instead.";
+    },
+    {timeout:10000}
+  );
+});
+let last = "";
+try { last = localStorage.getItem("lastCity") || ""; } catch {}
+if (last) { $("city").value = last; search(last); }
+</script>
+</body>
+</html>
